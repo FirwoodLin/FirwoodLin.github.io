@@ -21,11 +21,17 @@ GitHub scheduled runs can be delayed and can be disabled after prolonged reposit
 manual publication remains available. All content is derived from one checked-out course commit,
 shown on the reader homepage. A failed build does not deploy a partial website.
 
+Course URLs use the lecture date across the original date-only filenames, the
+`复习-` prefix and the newer course/week filenames. Source notes and separate
+exercise sheets keep their own pages without adding lectures to the sidebar.
+
 ## Local preview
 
 ```powershell
+git submodule update --init themes/landscape
 npm ci
 $env:CLASSES_SOURCE = 'C:/path/to/a/separate/SJTU-Classes/checkout'
+$env:NODE_OPTIONS = '--max-old-space-size=8192'
 npm run site:build
 npm run site:check
 npm run classes:preview

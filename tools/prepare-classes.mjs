@@ -1,29 +1,53 @@
 import { cp, lstat, readFile, writeFile, mkdir, readdir, rm } from 'node:fs/promises'
-import { extname, resolve, join } from 'node:path'
+import { extname, resolve, join, posix } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { slug as githubSlug } from 'github-slugger'
 
 const source = resolve(process.env.CLASSES_SOURCE || '.classes-source')
 const output = resolve('classes/content')
-const courses = ['现代信号处理', '高等计算机系统结构', '数字图像处理']
+const courses = new Map([['现代信号处理', 'MSP'], ['高等计算机系统结构', 'CA'], ['数字图像处理', 'DIP']])
 const commit = execFileSync('git', ['-C', source, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
 // Only generated content in this checkout may be replaced.
 if (output !== resolve('classes', 'content')) throw new Error('Unexpected output directory')
 await rm(output, { recursive: true, force: true })
 await mkdir(output, { recursive: true })
-const adapt = text => text.replaceAll('README.md', 'overview.md')
+// Keep published URLs stable when the course repository renames its Markdown files.
+function pageName(file, code) {
+  if (/^(?:复习-)?\d{4}-\d{2}-\d{2}(?:-\d+)?(?:-来源)?\.md$/.test(file)) {
+    return file.replace(/^复习-/, '')
+  }
+  const match = /^(MSP|CA|DIP)-W[1-9]\d*-(复习|复习题|来源)-(\d{2})(\d{2})(\d{2})(-\d+)?\.md$/.exec(file)
+  if (!match || match[1] !== code) return
+  const [, , type, year, month, day, part = ''] = match
+  return `20${year}-${month}-${day}${part}${type === '复习' ? '' : '-' + type}.md`
+}
+
+// Rewrite relative link destinations only. Leave labels, anchors and local resources intact.
+const adapt = (text, dir = '.') => text.replace(/(\]\(<?)([^\s<>#?()]+\.md)(?=[#?>)\s])/g, (link, open, href) => {
+  const target = posix.join(dir, href)
+  if (target === 'README.md') return open + posix.relative(dir, 'overview.md')
+  const folder = posix.dirname(target)
+  if (!courses.has(folder)) return link
+  const page = pageName(posix.basename(target), courses.get(folder))
+  return page ? open + posix.relative(dir, posix.join(folder, page)) : link
+})
   .replace(/^(#{1,6}) (.+\$.+)$/gm, (_, level, heading) => `${level} ${heading} {#${githubSlug(heading)}}`)
   .replace(/^([ \t]*)<details><summary>(.*?)<\/summary>([\s\S]*?)<\/details>/gm,
     (_, indent, title, body) => `${indent}<details>\n${indent}<summary>${title}</summary>\n\n${indent}${body.trim()}\n\n${indent}</details>`)
 await writeFile(join(output, 'overview.md'), adapt(await readFile(join(source, 'README.md'), 'utf8')))
 const catalog = { commit, courses: [], pages: ['index.md', 'overview.md'] }
-for (const name of courses) {
+for (const [name, code] of courses) {
   const courseSource = join(source, name)
   const courseOutput = join(output, name)
   const entries = await readdir(courseSource, { withFileTypes: true })
-  const files = entries.map(entry => entry.name)
-    .filter(file => /^\d{4}-\d{2}-\d{2}(?:-\d+)?(?:-来源)?\.md$/.test(file)).sort()
-  if (!files.length) throw new Error(`No course notes found: ${name}`)
+  const files = new Map()
+  for (const entry of entries) {
+    if (!entry.isFile()) continue
+    const page = pageName(entry.name, code)
+    if (!page) continue
+    if (files.has(page)) throw new Error(`Duplicate page in ${name}: ${files.get(page)} and ${entry.name}`)
+    files.set(page, entry.name)
+  }
   await mkdir(courseOutput, { recursive: true })
   if (entries.some(entry => entry.name === 'images' && entry.isDirectory())) {
     await cp(join(courseSource, 'images'), join(courseOutput, 'images'), {
@@ -35,17 +59,18 @@ for (const name of courses) {
     })
   }
   const lectures = []
-  for (const file of files) {
-    const text = await readFile(join(courseSource, file), 'utf8')
-    await writeFile(join(courseOutput, file), adapt(text))
+  for (const file of [...files.keys()].sort()) {
+    const text = await readFile(join(courseSource, files.get(file)), 'utf8')
+    await writeFile(join(courseOutput, file), adapt(text, name))
     catalog.pages.push(`${name}/${file}`)
-    if (!file.endsWith('-来源.md')) {
+    if (!/-(?:来源|复习题)\.md$/.test(file)) {
       const date = file.replace('.md', '')
       const summary = (text.match(/^本次范围[：:]\s*(.+)$/m)?.[1] || '')
         .replace(/（(?:画面)?课件[^）]*）/g, '').replaceAll('|', '／')
       lectures.push({ date, summary, link: `/${name}/${date}` })
     }
   }
+  if (!lectures.length) throw new Error(`No course notes found: ${name}`)
   catalog.courses.push({ name, lectures })
   catalog.pages.push(`${name}/index.md`)
   await writeFile(join(courseOutput, 'index.md'), `# ${name}\n\n按授课日期阅读详细笔记，或通过全站搜索查找概念。\n\n| 日期 | 本次内容 |\n| --- | --- |\n${lectures.map(l => `| [${l.date}](./${l.date}.md) | ${l.summary} |`).join('\n')}\n`)
